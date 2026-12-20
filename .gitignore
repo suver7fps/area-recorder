@@ -1,2 +1,5 @@
 AreaRecorder/build/
 .DS_Store
+Windows/bin/
+Windows/obj/
+Windows/publish/

@@ -4,11 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-`AreaRecorder/` is **Area Recorder**, a native macOS (15+) screen recorder: press ⌘⇧6, drag a rectangle, pick a sound source on a small panel, record; ⌘⇧6 again stops and saves an MP4 to the Desktop. UI strings are in Russian. A separate native Windows version is planned but not started (the user wants two non-cross-platform apps, not one shared codebase).
+**Area Recorder**: press a hotkey, drag a rectangle, pick a sound source on a small panel, record; the hotkey again stops and saves an MP4 to the Desktop. UI strings are in Russian. Published at github.com/suver7fps/area-recorder (public).
+
+Two separate native apps on purpose (the user does not want a cross-platform codebase); keep their behaviour in sync:
+- `AreaRecorder/`: macOS 15+, Swift/AppKit/ScreenCaptureKit, hotkey ⌘⇧6.
+- `Windows/`: Windows 11 only, C# .NET 8 WinForms + Windows.Graphics.Capture, hotkey Ctrl+Shift+6, framework-dependent single-file exe.
 
 User-chosen behaviour to preserve: hotkey only (no Dock icon, no menu-bar item — `LSUIElement`), one hotkey toggles start/stop, sound modes none / mic / system / both, MP4 only, cursor visible, save to Desktop.
 
-## Build & run
+## macOS: build & run
 
 There is no Xcode project or SwiftPM package: `build.sh` calls `swiftc` directly (Swift 5 language mode, `-O`), builds arm64 and x86_64, `lipo`s them and ad-hoc signs the bundle.
 
@@ -21,7 +25,7 @@ The user runs the installed copy at `/Applications/Area Recorder.app`. After a r
 
 Ad-hoc signing means each rebuild changes the code hash, so macOS may ask again for Screen Recording / Microphone permission.
 
-## Testing
+## macOS: testing
 
 No unit tests. Two hidden CLI modes in the binary are the way to check behaviour without the UI:
 
@@ -35,7 +39,7 @@ open -n -W --stdout log.txt --stderr log.txt "AreaRecorder/build/Area Recorder.a
 
 Check results with `ffprobe` (stream count/duration) and `ffmpeg -af volumedetect` (system audio is silent unless something plays, e.g. `afplay /System/Library/Sounds/Glass.aiff` during the test). The interactive hotkey → overlay → panel flow can only be tested by hand.
 
-## Architecture
+## macOS: architecture
 
 - `AppDelegate.swift` owns a state machine (`idle → selecting → configuring → starting → recording → finishing`). The single hotkey's meaning depends on the state (start selection / cancel / start recording / stop). It also handles permissions, alerts, the saved-file notification and `--selftest`.
 - `HotKey.swift` uses the Carbon `RegisterEventHotKey` API, which needs no Accessibility permission. ⌘⇧3/4/5 are taken by macOS screenshots, which is why ⌘⇧6 is used.
@@ -47,3 +51,24 @@ Check results with `ffprobe` (stream count/duration) and `ffmpeg -af volumedetec
   - Mic uses `captureMicrophone`; system audio uses `capturesAudio`.
   - Stop = `removeRecordingOutput`, wait for the delegate's finish (10 s timeout), `stopCapture`, then move the file to the Desktop.
 - `AudioMixer.swift`: in "both" mode SCK writes system audio and mic as **two separate audio tracks**, which most players don't play together. After recording, `AVAssetReaderAudioMixOutput` mixes them into one AAC track while video samples are copied without re-encoding.
+
+## Windows
+
+Build (works on this Mac too thanks to `EnableWindowsTargeting`; the SDK is at `~/.dotnet/dotnet`, not on PATH). The exe can only be run and tested on Windows, which is not available here:
+
+```bash
+cd Windows
+~/.dotnet/dotnet build -c Release
+~/.dotnet/dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish
+```
+
+Architecture: it mirrors the macOS app. `AppController` (an `ApplicationContext`, no main form) runs the same state machine; `HotKey` uses `RegisterHotKey` on a message-only window. The app is Per-Monitor-V2 DPI aware, so all rectangles are physical pixels. Overlay and frame forms ignore `WM_DPICHANGED` so they keep exact monitor bounds.
+- `Overlays.cs`: `SelectionForm` (one per monitor) shows a frozen screenshot, dimmed. `FrameWindow` is a click-through border.
+- `ControlPanel.cs`: the floating panel. The panel and frame use `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so they never appear in the video.
+- `Recorder.cs`:
+  - WGC captures the whole monitor (`CaptureInterop.cs` does the raw-vtable WinRT↔D3D11 interop via Vortice); each frame is cropped on the GPU into `lastFrame`.
+  - Pushes are limited to 60 fps; a heartbeat repeats the last frame on a still screen, because WGC sends frames only on change.
+  - A `MediaStreamSource` feeds `MediaTranscoder` (H.264 + AAC MP4) through deferred `SampleRequested` handlers reading from bounded queues. Timestamps are relative to a `Stopwatch` start.
+  - Borderless capture is requested via `GraphicsCaptureAccess`.
+- `AudioCapture.cs`: NAudio WASAPI loopback and/or mic go through a buffer, resample and stereo conversion, then `MixingSampleProvider`. A pump thread pulls real-time-paced 16-bit chunks with a 50 ms cushion. Silence is played through `WasapiOut` because loopback delivers nothing while nothing plays. Unlike macOS, mixing happens live, so there is no post-processing step.
+- Settings (last sound mode, welcome shown) live in `%APPDATA%\AreaRecorder\settings.json`; the saved-file toast uses Microsoft.Toolkit.Uwp.Notifications.
